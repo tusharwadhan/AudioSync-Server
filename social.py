@@ -44,6 +44,7 @@ WebSocket message types handled here
     social_snapshot   {online, friends, lounge, unread_dms, pending_requests}
     presence_join     {uid, name, avatar_url}
     presence_leave    {uid}
+    presence_hide_set {peer_uid, hidden}  — hide my online dot / last seen / typing from one friend
     lounge_message    {id, from_uid, from_name, from_avatar_url, text?, np_*, sent_at}
     dm_message        {id, from_uid, from_name, from_avatar_url, text?, np_*, sent_at, gate_state}
     dm_friendship_formed {peer_uid}
@@ -439,11 +440,20 @@ async def _send_to_uid(uid: str, msg: dict) -> bool:
     return await _send(entry.websocket, msg)
 
 
-async def _broadcast(msg: dict, exclude_uid: str | None = None) -> None:
+async def _broadcast(
+    msg: dict,
+    exclude_uid: str | None = None,
+    hidden_from: "set[str] | frozenset[str] | None" = None,
+) -> None:
+    """Send `msg` to every connected user. `hidden_from` is a set of viewer
+    uids that must NOT receive it (presence events about someone who hides
+    from them)."""
     payload = json.dumps(msg)
     tasks = []
     for entry in presence.all_entries():
         if exclude_uid and entry.uid == exclude_uid:
+            continue
+        if hidden_from and entry.uid in hidden_from:
             continue
         tasks.append(_safe_send_text(entry.websocket, payload))
     if tasks:
@@ -537,6 +547,109 @@ async def broadcast_user_status_changed(
     audience = list(friend_uids | {uid})
     print(f"[user_status_changed] uid={uid} audience={len(audience)}")
     await _broadcast_to_audience(audience, msg)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Hide presence from one specific friend
+# ─────────────────────────────────────────────────────────────────────
+#
+# `PresenceHidden(user_uid, viewer_uid)`: user_uid's online dot, last seen and
+# typing are not shown to viewer_uid. It is enforced HERE, at every place
+# presence leaves the server, so the viewer's app version is irrelevant: an old
+# app simply never hears the user as online.
+#
+# `_hidden_cache[user]` = the viewers that user hides from. It is filled when the
+# user subscribes (so it is always there while they are connected, which is when
+# presence events about them are sent) and kept in step by the handler below.
+PRESENCE_HIDE_ENABLED = os.environ.get("PRESENCE_HIDE", "0") == "1"
+PRESENCE_HIDE_MAX = 200
+_hidden_cache: "dict[str, set[str]]" = {}
+
+
+async def _refresh_hidden(uid: str) -> bool:
+    """Reload `uid`'s hide list from the database (two tries). On success the
+    cache is replaced; on failure an older cached copy is kept. True when the
+    list is known afterwards."""
+    for attempt in (1, 2):
+        try:
+            async with _session_scope() as session:
+                _hidden_cache[uid] = await _load_hidden_viewers(session, uid)
+            return True
+        except Exception as e:
+            print(f"[social] hide list load failed for {uid[:8]} (try {attempt}): {type(e).__name__}")
+    return uid in _hidden_cache
+
+
+async def _hidden_for(uid: str) -> "set[str] | None":
+    """Viewers `uid` hides from, or None when that cannot be determined right
+    now. Callers FAIL CLOSED on None: a presence event about `uid` is not sent
+    rather than risk showing someone who is hidden from the viewer."""
+    cached = _hidden_cache.get(uid)
+    if cached is not None:
+        return cached
+    return _hidden_cache.get(uid) if await _refresh_hidden(uid) else None
+
+
+async def _broadcast_presence(msg: dict, uid: str, exclude_self: bool = True) -> bool:
+    """Broadcast a presence event about `uid`, skipping viewers `uid` hides from.
+    Fails closed: nothing is sent (and False returned) if the hide list is unknown."""
+    hidden = await _hidden_for(uid)
+    if hidden is None:
+        print(f"[social] presence event for {uid[:8]} withheld: hide list unknown")
+        return False
+    await _broadcast(msg, exclude_uid=uid if exclude_self else None, hidden_from=hidden)
+    return True
+
+
+async def _announce_join_when_known(uid: str) -> None:
+    """The hide list could not be read at connect, so the join was withheld.
+    Keep trying for a short while and announce once it is known."""
+    for _ in range(6):
+        await asyncio.sleep(5)
+        entry = presence.get(uid)
+        if entry is None or entry.away:
+            return
+        if await _hidden_for(uid) is not None:
+            await _broadcast_presence(
+                {
+                    "type": "presence_join",
+                    "uid": uid,
+                    "name": entry.name or "",
+                    "avatar_url": entry.avatar_url,
+                },
+                uid,
+            )
+            return
+
+
+async def _load_hidden_viewers(session: AsyncSession, uid: str) -> "set[str]":
+    rows = (
+        await session.execute(
+            select(models.PresenceHidden.viewer_uid)
+            .where(models.PresenceHidden.user_uid == uid)
+        )
+    ).scalars().all()
+    return set(rows)
+
+
+async def _hiders_of(session: AsyncSession, viewer_uid: str) -> "set[str]":
+    """Users who hide their presence from `viewer_uid`."""
+    rows = (
+        await session.execute(
+            select(models.PresenceHidden.user_uid)
+            .where(models.PresenceHidden.viewer_uid == viewer_uid)
+        )
+    ).scalars().all()
+    return set(rows)
+
+
+def _online_list_for(viewer_uid: str, hiders: "set[str]") -> list[dict]:
+    """The "who is online" list as `viewer_uid` may see it: not themselves,
+    and not anyone who hides from them."""
+    return [
+        o for o in presence.online_summaries()
+        if o["uid"] != viewer_uid and o["uid"] not in hiders
+    ]
 
 
 async def _muted_uids_for(session: AsyncSession, user_uid: str) -> set[str]:
@@ -708,9 +821,13 @@ async def _ensure_thread_state(
     return row, True
 
 
-async def _friend_summaries(session: AsyncSession, uid: str) -> list[dict]:
+async def _friend_summaries(
+    session: AsyncSession, uid: str, hiders: "set[str] | None" = None
+) -> list[dict]:
     """Return [{uid, name, avatar_url, is_online, last_seen_ms}] for all
-    friends of uid."""
+    friends of uid. A friend in `hiders` (hides their presence from uid) is
+    reported offline with no last-seen time."""
+    hiders = hiders or set()
     # JOIN against users to pick up display_name + photo_url + last_seen.
     # Friendship rows store the pair with uid_a < uid_b, so the friend's
     # uid is whichever side isn't `uid`.
@@ -744,8 +861,8 @@ async def _friend_summaries(session: AsyncSession, uid: str) -> list[dict]:
             # as misses. See photo_url_with_version() docstring.
             "avatar_url": photo_url_with_version(photo_url, photo_updated_at),
             "status_text": status_text,
-            "is_online": presence.is_visible(friend_uid),
-            "last_seen_ms": _to_ms(last_seen),
+            "is_online": presence.is_visible(friend_uid) and friend_uid not in hiders,
+            "last_seen_ms": None if friend_uid in hiders else _to_ms(last_seen),
         }
         for (friend_uid, display_name, photo_url, photo_updated_at, status_text, last_seen) in rows
     ]
@@ -856,10 +973,11 @@ async def _build_snapshot(session: AsyncSession, uid: str) -> dict:
 
     # Online list — strip the user themselves out so the client doesn't
     # have to filter.
-    online = [o for o in presence.online_summaries() if o["uid"] != uid]
+    hiders = await _hiders_of(session, uid)
+    online = _online_list_for(uid, hiders)
 
     # Friends with online flag.
-    friends = await _friend_summaries(session, uid)
+    friends = await _friend_summaries(session, uid, hiders)
 
     # Lounge: newest 200 messages, oldest-first for direct render.
     lounge_rows = (
@@ -1094,6 +1212,8 @@ async def _build_snapshot(session: AsyncSession, uid: str) -> dict:
         "dm_modes": mode_by_peer,
         # R2: muted peers (DM notification suppression list).
         "muted_peers": muted_peers,
+        # Friends I hide my online dot / last seen / typing from (my own list).
+        "presence_hidden_from": sorted(await _load_hidden_viewers(session, uid)),
         # R2: per-peer clear-chat cutoffs so the client can hide local
         # echo of older messages it doesn't have in the snapshot
         # (e.g. messages that haven't been GC'd yet on the server).
@@ -1101,7 +1221,7 @@ async def _build_snapshot(session: AsyncSession, uid: str) -> dict:
         "server_time": _to_ms(_now()),
         # Capability list so a newer app can tell what this server speaks
         # and fall back gracefully against an older one.
-        "features": SERVER_FEATURES,
+        "features": SERVER_FEATURES + (["presence_hide_v1"] if PRESENCE_HIDE_ENABLED else []),
     }
 
 
@@ -1160,6 +1280,10 @@ async def handle_social_subscribe(client_id: str, websocket: WebSocket, msg: dic
             user_row.last_seen = _now()
             await session.commit()
 
+    # Refresh my hide list BEFORE anything about me is announced. If it cannot
+    # be read, the join below is withheld (and retried), never sent to all.
+    await _refresh_hidden(uid)
+
     kicked = presence.subscribe(websocket, client_id, uid, name or "Anonymous", avatar_url)
     if kicked is not None:
         # Tell the kicked socket why they got bumped, in case it's still
@@ -1179,19 +1303,21 @@ async def handle_social_subscribe(client_id: str, websocket: WebSocket, msg: dic
             # The old entry was visible and friends were told "joined";
             # this reconnect replaces it hidden, so retire it explicitly or
             # they would keep showing the user online.
-            await _broadcast({"type": "presence_leave", "uid": uid}, exclude_uid=uid)
+            await _broadcast_presence({"type": "presence_leave", "uid": uid}, uid)
 
-    # Broadcast our arrival to everyone else.
+    # Broadcast our arrival to everyone else (except viewers I hide from).
     if not start_away:
-        await _broadcast(
+        sent = await _broadcast_presence(
             {
                 "type": "presence_join",
                 "uid": uid,
                 "name": name or "",
                 "avatar_url": avatar_url,
             },
-            exclude_uid=uid,
+            uid,
         )
+        if not sent:
+            asyncio.ensure_future(_announce_join_when_known(uid))
 
     # Build + send the initial snapshot.
     async with _session_scope() as session:
@@ -1234,7 +1360,9 @@ async def handle_social_disconnect(client_id: str, seen_at: float | None = None)
         return
     if kicked.away:
         return  # already announced as gone when they went away
-    await _broadcast({"type": "presence_leave", "uid": kicked.uid})
+    await _broadcast_presence(
+        {"type": "presence_leave", "uid": kicked.uid}, kicked.uid, exclude_self=False
+    )
 
 
 # A live app sends `presence_ping` every 30s (and any frame refreshes the
@@ -1341,6 +1469,82 @@ async def handle_dm_set_mute(client_id: str, websocket: WebSocket, msg: dict) ->
     })
 
 
+async def handle_presence_hide_set(client_id: str, websocket: WebSocket, msg: dict) -> None:
+    """`presence_hide_set {peer_uid, hidden}` - hide (or show again) my online
+    dot, last seen and typing to ONE friend.
+
+    Silent: the friend gets no notice. If I am visible right now the friend
+    is sent an ordinary `presence_leave` (hiding) or `presence_join`
+    (showing again) so even an old app updates at once. Reply is sent only to
+    the caller (`presence_hide_changed`).
+    """
+    me = presence.uid_for_client(client_id)
+    if me is None:
+        await _send(websocket, _err("not_subscribed", "Call social_subscribe first"))
+        return
+    peer = msg.get("peer_uid")
+    if not isinstance(peer, str) or not peer or len(peer) > 128 or peer == me:
+        await _send(websocket, _err("bad_request", "peer_uid required"))
+        return
+    hidden = msg.get("hidden") is True
+    # New hides need the flag. SHOWING AGAIN is always allowed, so switching the
+    # flag off can never leave someone stuck hidden with no way to undo it.
+    if hidden and not PRESENCE_HIDE_ENABLED:
+        await _send(websocket, _err("feature_off", "presence hiding is not enabled"))
+        return
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    async with _session_scope() as session:
+        if hidden:
+            # Friends only, and a sane cap per user.
+            if not await _is_friend(session, me, peer):
+                await _send(websocket, _err("not_friends", "You can only hide from a friend"))
+                return
+            current = await _load_hidden_viewers(session, me)
+            if peer not in current and len(current) >= PRESENCE_HIDE_MAX:
+                await _send(websocket, _err("limit", "Too many hidden friends"))
+                return
+            await session.execute(
+                pg_insert(models.PresenceHidden.__table__).values(
+                    user_uid=me, viewer_uid=peer, created_at=_now(),
+                ).on_conflict_do_nothing(index_elements=["user_uid", "viewer_uid"])
+            )
+        else:
+            await session.execute(
+                models.PresenceHidden.__table__.delete().where(
+                    (models.PresenceHidden.user_uid == me) &
+                    (models.PresenceHidden.viewer_uid == peer)
+                )
+            )
+        await session.commit()
+        _hidden_cache[me] = await _load_hidden_viewers(session, me)
+    print(f"[presence_hide_set] user={me[:8]} peer={peer[:8]} hidden={hidden}")
+
+    # Bring the friend's screen in line right now. Only if I am showing as
+    # online to others (not away), otherwise they already see me offline.
+    entry = presence.get(me)
+    if entry is not None and not entry.away:
+        if hidden:
+            await _send_to_uid(peer, {"type": "presence_leave", "uid": me})
+        else:
+            await _send_to_uid(
+                peer,
+                {
+                    "type": "presence_join",
+                    "uid": me,
+                    "name": entry.name or "",
+                    "avatar_url": entry.avatar_url,
+                },
+            )
+    if hidden and _typing_forget(me, peer):
+        await _typing_stopped(me, peer)
+
+    await _send_to_uid(me, {
+        "type": "presence_hide_changed",
+        "peer_uid": peer,
+        "hidden": hidden,
+    })
+
+
 async def handle_dm_clear_chat(client_id: str, websocket: WebSocket, msg: dict) -> None:
     """R2: one-sided clear-chat. Upserts a cutoff for the (caller,
     peer) pair so the caller's snapshot filters out messages with
@@ -1407,6 +1611,19 @@ async def handle_dm_unfriend(client_id: str, websocket: WebSocket, msg: dict) ->
                 models.DmThreadState.uid_b == b,
             )
         )
+        # Presence hiding is a setting between FRIENDS: drop it both ways so a
+        # later re-friend does not silently stay hidden (and the rows do not
+        # count against the cap).
+        await session.execute(
+            delete(models.PresenceHidden).where(
+                or_(
+                    and_(models.PresenceHidden.user_uid == me,
+                         models.PresenceHidden.viewer_uid == peer),
+                    and_(models.PresenceHidden.user_uid == peer,
+                         models.PresenceHidden.viewer_uid == me),
+                )
+            )
+        )
         # Wipe undelivered DMs on both directions so the peer doesn't
         # see a phantom unread after being unfriended.
         await session.execute(
@@ -1418,6 +1635,11 @@ async def handle_dm_unfriend(client_id: str, websocket: WebSocket, msg: dict) ->
             )
         )
         await session.commit()
+    # Keep the in-memory hide lists in step with the rows just deleted.
+    if me in _hidden_cache:
+        _hidden_cache[me].discard(peer)
+    if peer in _hidden_cache:
+        _hidden_cache[peer].discard(me)
 
     # Notify both sides so their UIs drop the friend chip + thread.
     payload = {"type": "dm_unfriended", "peer_uid_for_recipient": me, "by_uid": me}
@@ -1465,16 +1687,16 @@ async def _apply_away(client_id: str, away: bool) -> None:
         # The user may have reconnected visibly while we awaited the DB write.
         if presence.get(uid) is not entry or not entry.away:
             return
-        await _broadcast({"type": "presence_leave", "uid": uid}, exclude_uid=uid)
+        await _broadcast_presence({"type": "presence_leave", "uid": uid}, uid)
     else:
-        await _broadcast(
+        await _broadcast_presence(
             {
                 "type": "presence_join",
                 "uid": uid,
                 "name": entry.name or "",
                 "avatar_url": entry.avatar_url,
             },
-            exclude_uid=uid,
+            uid,
         )
 
 
@@ -2803,6 +3025,9 @@ async def handle_dm_chat_typing(
     is_typing = bool(msg.get("isTyping", True))
     if not peer or len(peer) > 128:
         return
+    hidden = await _hidden_for(me)
+    if hidden is None or peer in hidden:
+        return  # I hide from this friend (or that is unknown): they never see me typing
     if is_typing:
         _typing_arm(me, peer)
     else:

@@ -135,6 +135,24 @@ class MutedPeer(Base):
         return f"<MutedPeer user={self.user_uid} peer={self.peer_uid}>"
 
 
+class PresenceHidden(Base):
+    """`user_uid` hides their online dot, last-seen and typing from `viewer_uid`.
+
+    One-way and silent: the viewer is never told, they simply see the
+    user as offline. Enforced server-side at every place presence leaves the
+    server, so the viewer's app version does not matter. See alembic 0020."""
+    __tablename__ = "presence_hidden"
+
+    user_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    viewer_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    def __repr__(self) -> str:
+        return f"<PresenceHidden user={self.user_uid} viewer={self.viewer_uid}>"
+
+
 class LyricsOffset(Base):
     """One person's timing correction for one set of lyrics.
 
