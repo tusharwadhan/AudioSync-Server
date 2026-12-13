@@ -103,6 +103,7 @@ ADMIN_SECRET = os.getenv("SYNCAURA_ADMIN_SECRET", "")
 PUBLIC_API_V1_PATHS = (
     "/api/v1/update/check",
     "/api/v1/announcement",
+    "/api/v1/seasonal",
     # Share links. Every app build to date constructs them from
     # ApiConfig.baseUrl, which ends in /api/v1, while the share pages live
     # at the ROOT — so every shared link died here with "Invalid or missing
@@ -232,17 +233,14 @@ class RoomListResponse(BaseModel):
 
 # App update configuration - modify these values to control updates
 APP_UPDATE_CONFIG = {
-    "latestVersion": "6.0.0",
-    "latestVersionCode": 90,
-    "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.0.0.apk",
-    "releaseNotes": "SyncAura 6.0 is here. A new look on every screen — Home, Search, Library, Downloads and Settings. Play a Moment right in the chat.",
-    # Major-digit jump (5.x -> 6.0.0): the client classifier routes this to the MAJOR tier
-    # (full update sheet, Update + Later). Optional: mandatoryBelow stays at 41 and it is not
-    # an emergency.
+    "latestVersion": "6.0.1",
+    "latestVersionCode": 91,
+    "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.0.1.apk",
+    "releaseNotes": "Your 2026 recap is here, with a song on every card. Plus a winter touch: gentle snow on the main screens.",
     "mandatoryBelow": 41,
     "isEmergency": False,
-    # PUBLIC: offered to everyone (empty list = no targeting).
-    "targetEmails": [],
+    # Sushil only for now (TestFlight-style cohort); empty list = everyone.
+    "targetEmails": ["sushil3994kumar@gmail.com"],
 }
 
 
@@ -252,6 +250,13 @@ APP_UPDATE_CONFIG = {
 ANNOUNCEMENT_CONFIG = {
     "visible": False,
     "message": "",
+}
+
+# Seasonal visuals the app can be told to switch off remotely (the winter
+# snow). Starts from the SYNCAURA_SNOW env var (default on); the admin
+# endpoint flips it at runtime, and a redeploy falls back to the env value.
+SEASONAL_CONFIG = {
+    "snow": os.getenv("SYNCAURA_SNOW", "1").strip().lower() not in ("0", "false", "off", "no"),
 }
 
 
@@ -2850,6 +2855,30 @@ async def admin_set_target_emails(request: Request):
         "count": len(deduped),
         "version": APP_UPDATE_CONFIG["latestVersion"],
     }
+
+
+@api.get("/seasonal")
+async def get_seasonal():
+    """Public switches for seasonal visuals. The app still applies its own
+    date window and the user's own setting; this is the remote off-switch."""
+    return {"snow": bool(SEASONAL_CONFIG["snow"])}
+
+
+@api.post("/admin/set-seasonal")
+async def admin_set_seasonal(request: Request):
+    """Admin-only: turn the winter snow on/off for every install.
+    Body: { "snow": bool }   (X-API-Key + X-Admin-Secret, like set-announcement)"""
+    admin_header = request.headers.get("X-Admin-Secret", "")
+    if not ADMIN_SECRET or admin_header != ADMIN_SECRET:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    if not isinstance(body.get("snow"), bool):
+        return JSONResponse({"error": "expected `snow` to be true or false"}, status_code=400)
+    SEASONAL_CONFIG["snow"] = body["snow"]
+    return {"ok": True, "snow": SEASONAL_CONFIG["snow"]}
 
 
 @api.post("/admin/set-announcement")
