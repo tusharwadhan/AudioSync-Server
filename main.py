@@ -239,7 +239,7 @@ APP_UPDATE_CONFIG = {
     "latestVersion": "6.1.0",
     "latestVersionCode": 92,
     "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.1.0.apk",
-    "releaseNotes": "Your 2026 recap is here, with a song on every card. Plus a winter touch: gentle snow on the main screens.",
+    "releaseNotes": "Your 2026 recap is ready. I know it's a shame you have to update for it, keep loving 👀🤍",
     "mandatoryBelow": 41,
     "isEmergency": False,
     # Tushar + Sushil for now (TestFlight-style cohort); empty list = everyone.
