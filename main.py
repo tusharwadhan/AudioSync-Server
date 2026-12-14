@@ -236,14 +236,14 @@ class RoomListResponse(BaseModel):
 
 # App update configuration - modify these values to control updates
 APP_UPDATE_CONFIG = {
-    "latestVersion": "6.0.1",
-    "latestVersionCode": 91,
-    "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.0.1.apk",
+    "latestVersion": "6.1.0",
+    "latestVersionCode": 92,
+    "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.1.0.apk",
     "releaseNotes": "Your 2026 recap is here, with a song on every card. Plus a winter touch: gentle snow on the main screens.",
     "mandatoryBelow": 41,
     "isEmergency": False,
-    # Sushil only for now (TestFlight-style cohort); empty list = everyone.
-    "targetEmails": ["sushil3994kumar@gmail.com"],
+    # Tushar + Sushil for now (TestFlight-style cohort); empty list = everyone.
+    "targetEmails": ["tushar.code05@gmail.com", "sushil3994kumar@gmail.com"],
 }
 
 
