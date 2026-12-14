@@ -208,6 +208,9 @@ class UpdateResponse(BaseModel):
     # `mandatory` semantics regardless of the mandatoryBelow gate. Reserve for
     # security fixes and "playback fundamentally broken" releases.
     isEmergency: bool = False
+    # Remote switch for the winter snow, riding on the startup update check so the
+    # app needs no extra call. Old apps ignore it.
+    snow: bool = False
 
 
 class AnnouncementResponse(BaseModel):
@@ -2782,6 +2785,7 @@ def _check_update_logic(versionCode: int, versionName: str = "", email: str = ""
         apkUrl=APP_UPDATE_CONFIG["apkUrl"] if update_available else None,
         releaseNotes=APP_UPDATE_CONFIG["releaseNotes"] if update_available else None,
         isEmergency=is_emergency if update_available else False,
+        snow=bool(SEASONAL_CONFIG["snow"]),
     )
 
 
