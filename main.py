@@ -242,8 +242,8 @@ APP_UPDATE_CONFIG = {
     "releaseNotes": "Your 2026 recap is ready. I know it's a shame you have to update for it, keep loving 👀🤍",
     "mandatoryBelow": 41,
     "isEmergency": False,
-    # Tushar + Sushil for now (TestFlight-style cohort); empty list = everyone.
-    "targetEmails": ["tushar.code05@gmail.com", "sushil3994kumar@gmail.com"],
+    # PUBLIC: offered to everyone (empty list = no targeting).
+    "targetEmails": [],
 }
 
 
@@ -256,10 +256,10 @@ ANNOUNCEMENT_CONFIG = {
 }
 
 # Seasonal visuals the app can be told to switch off remotely (the winter
-# snow). Starts from the SYNCAURA_SNOW env var (default ON); the admin
+# snow). Starts from the SYNCAURA_SNOW env var (default OFF); the admin
 # endpoint flips it at runtime, and a redeploy falls back to the env value.
 SEASONAL_CONFIG = {
-    "snow": os.getenv("SYNCAURA_SNOW", "1").strip().lower() not in ("0", "false", "off", "no"),
+    "snow": os.getenv("SYNCAURA_SNOW", "0").strip().lower() not in ("0", "false", "off", "no"),
 }
 
 
