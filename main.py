@@ -240,7 +240,7 @@ APP_UPDATE_CONFIG = {
     "latestVersionCode": 92,
     "apkUrl": "https://raw.githubusercontent.com/tusharwadhan/AudioSync-Server/tushar/releases/syncaura-6.1.0.apk",
     "releaseNotes": "Your 2026 recap is ready. I know it's a shame you have to update for it, keep loving 👀🤍",
-    "mandatoryBelow": 41,
+    "mandatoryBelow": 92,
     "isEmergency": False,
     # PUBLIC: offered to everyone (empty list = no targeting).
     "targetEmails": [],
